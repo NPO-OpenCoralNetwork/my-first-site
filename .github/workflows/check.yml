@@ -1,0 +1,140 @@
+# 自動のチェック：プルリクエストの説明と、ページの中身を、機械が確かめます。
+# ・外の部品（uses:）は使っていません。動くのは、このファイルに書いてある命令だけです。
+# ・できること（permissions）は、中身を読むことと、プルリクエストにコメントを書くことだけです。
+# ・見ているのは、決まった点だけです。内容のよしあしは、見ていません。
+name: 提出前のチェック
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    name: 説明とページを確かめる
+    # ひな形のリポジトリそのものでは、動かしません
+    if: ${{ !github.event.repository.is_template }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 確かめる
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # プルリクエストの説明は、人が書いた文です。命令としては使わず、文字として読むだけにします
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          MARK='<!-- my-first-site-check -->'
+          ng=''
+          ng_n=0
+          ok=''
+          tips=''
+          add_ng() { ng="${ng}- ❌ $1"$'\n'; ng_n=$((ng_n + 1)); }
+          add_ok() { ok="${ok}- ✅ $1"$'\n'; }
+          add_tip() { tips="${tips}- 💡 $1"$'\n'; }
+
+          # 説明の文から、コメント（<!-- と --> の間）を取りのぞく
+          body=$(printf '%s\n' "$PR_BODY" | tr -d '\r' | awk '
+            {
+              line = $0
+              out = ""
+              while (length(line) > 0) {
+                if (inc) {
+                  k = index(line, "-->")
+                  if (k == 0) { line = "" } else { line = substr(line, k + 3); inc = 0 }
+                } else {
+                  k = index(line, "<!--")
+                  if (k == 0) { out = out line; line = "" } else { out = out substr(line, 1, k - 1); line = substr(line, k + 4); inc = 1 }
+                }
+              }
+              print out
+            }')
+
+          # 見出しがあるか
+          has_heading() {
+            printf '%s\n' "$body" | awk -v h="$1" '/^#/ && index($0, h) > 0 { found = 1 } END { exit found ? 0 : 1 }'
+          }
+          # 見出しの下に書いてある文（次の見出しまで）。空白は取りのぞく
+          section() {
+            printf '%s\n' "$body" | awk -v h="$1" '/^#/ { inside = (index($0, h) > 0); next } inside { print }' | tr -d ' \t\n' | sed 's/　//g'
+          }
+          # GitHub に問い合わせる。読めないときは、空にする（gh は、うまくいかなかったときも、答えの文を出すため）
+          api() { local out; if out=$(gh api "$@" 2>/dev/null); then printf '%s\n' "$out"; fi; }
+          # リポジトリのファイルを、文字として読む（読めないときは、空）
+          read_file() {
+            api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1?ref=$HEAD_SHA"
+          }
+          # 書きかえる前の印（【ここに…】）が残っている行の数
+          marks() {
+            printf '%s\n' "$1" | grep -c '【ここに' || true
+          }
+
+          # 1. 「自分で確かめたこと」が書いてあるか
+          if ! has_heading '自分で確かめたこと'; then
+            add_ng '説明に「自分で確かめたこと」の見出しがありません。見出し（## 自分で確かめたこと）を足して、その下に、確かめたことを書いてください。'
+          elif [ -z "$(section '自分で確かめたこと')" ]; then
+            add_ng '「自分で確かめたこと」の下が、空です。差分を読んだ、ページを開いて見た、など、自分で確かめたことを書いてください。'
+          else
+            add_ok '「自分で確かめたこと」が書いてあります。'
+          fi
+
+          # 2. ページに、書きかえる前の印が残っていないか
+          page=$(read_file index.html)
+          if [ -z "$page" ]; then
+            add_tip 'index.html を読めなかったので、ページの中身の確認は、とばしました。'
+          elif [ "$(marks "$page")" -gt 0 ]; then
+            n=$(marks "$page")
+            add_ng "index.html に、書きかえる前の印（【ここに…】）が、${n} 行残っています。自分のことばに書きかえてください。"
+          else
+            add_ok 'index.html に、書きかえる前の印は残っていません。'
+          fi
+
+          # 3. 知らせ（ここからは、赤にしません）
+          closes=$(printf '%s\n' "$body" | grep -Eic '(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+#[0-9]+' || true)
+          if [ "$closes" -gt 0 ]; then
+            add_ok '閉じる Issue が書いてあります。マージすると、その Issue が閉じます。'
+          else
+            add_tip '閉じる Issue の番号が、まだ書いてありません。「Closes #1」のように書くと、マージしたときに、その Issue が閉じます。'
+          fi
+          if [ "$(marks "$(read_file AGENTS.md)")" -gt 0 ]; then
+            add_tip 'AGENTS.md に、書きかえる前の印（【ここに…】）が残っています。きまりは、第 10 回で書きます。'
+          fi
+          readme_marks=$(marks "$(read_file README.md)")
+          if [ "$readme_marks" -gt 0 ]; then
+            # このプルリクエストで README.md を変えているか（第 11 回）で、知らせの文を変える
+            files=$(api "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+            case $'\n'"$files"$'\n' in
+              *$'\n'README.md$'\n'*) add_tip "README.md に、書きかえる前の印（【ここに…】）が、${readme_marks} 行残っています。自分のことばに書きかえてください。" ;;
+              *) add_tip 'README.md は、まだ書きかえていません。いまは直さなくて大丈夫です（第 11 回で仕上げます）。' ;;
+            esac
+          fi
+
+          if [ "$ng_n" -eq 0 ]; then
+            head='結果：**合格**です。'
+          else
+            head="結果：**直す所が ${ng_n} つ**あります。直してプッシュするか、説明を書き直すと、もう一度チェックが走ります。"
+          fi
+          msg=$(printf '%s\n' "$MARK" '## 提出前のチェック' '' "$head" ''; printf '%s' "$ng$ok$tips"; printf '\n%s\n' '_このチェックは、決まった点だけを機械が見ています。内容のよしあしは、見ていません。_')
+          printf '%s\n' "$msg"
+          printf '%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+
+          # プルリクエストにも、同じ結果をコメントで知らせる（前のコメントがあれば書きかえる。できないときは、とばす）
+          cid=$(api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" --jq "map(select(.body | contains(\"$MARK\"))) | .[0].id // empty")
+          case "$cid" in *[!0-9]*) cid='' ;; esac
+          if [ -n "$cid" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body="$msg" > /dev/null 2>&1 || echo 'コメントを書きかえられませんでした。結果は、この実行の Summary にあります。'
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$msg" > /dev/null 2>&1 || echo 'コメントを書けませんでした。結果は、この実行の Summary にあります。'
+          fi
+
+          if [ "$ng_n" -gt 0 ]; then
+            printf '%s' "$ng" | sed 's/^- ❌ //' | while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=提出前のチェック::$line"; fi
+            done
+            exit 1
+          fi

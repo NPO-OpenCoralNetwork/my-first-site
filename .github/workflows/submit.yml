@@ -1,0 +1,201 @@
+# 提出の確認：リポジトリの全体を、決まった 8 つの点だけ、機械が確かめます（第 11 回）。
+# ・「Actions」のタブで、左の「提出の確認」をえらび、「Run workflow」をおして、自分で動かします。
+# ・外の部品（uses:）は使っていません。動くのは、このファイルに書いてある命令だけです。
+# ・できること（permissions）は、読むことだけです。リポジトリの中身は、何も書きかえません。
+# ・結果は、この実行のページ（Summary）に出ます。点数や順位は出しません。
+# ・見ているのは、決まった点だけです。内容のよしあしは、見ていません。
+name: 提出の確認
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_ai:
+        description: 'AI に関わる点（6 の「AI にたのんだこと」と、7 の AGENTS.md）も確かめる'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  pages: read
+
+jobs:
+  submit:
+    name: リポジトリを確かめる
+    # ひな形のリポジトリそのものでは、動かしません
+    if: ${{ !github.event.repository.is_template }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 確かめる
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WITH_AI: ${{ inputs.with_ai }}
+        run: |
+          ok=''
+          todo=''
+          todo_n=0
+          add_ok() { ok="${ok}- ✅ $1"$'\n'; }
+          add_todo() { todo="${todo}- ⏳ $1"$'\n'; todo_n=$((todo_n + 1)); }
+          # このリポジトリのことを、GitHub に問い合わせる。
+          # 読めないときは、空にする（gh は、うまくいかなかったときも、答えの文を出すため）
+          api() { local out; if out=$(gh api "$@" 2>/dev/null); then printf '%s\n' "$out"; fi; }
+          # リポジトリのファイルを、文字として読む（main の、いまの中身）
+          read_file() { api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$1"; }
+          # 書きかえる前の印（【ここに…】）が残っている行の数
+          marks() { printf '%s\n' "$1" | grep -c '【ここに' || true; }
+          # 説明の文から、コメント（<!-- と --> の間）を取りのぞく
+          strip_comments() {
+            tr -d '\r' | awk '
+              {
+                line = $0
+                out = ""
+                while (length(line) > 0) {
+                  if (inc) {
+                    k = index(line, "-->")
+                    if (k == 0) { line = "" } else { line = substr(line, k + 3); inc = 0 }
+                  } else {
+                    k = index(line, "<!--")
+                    if (k == 0) { out = out line; line = "" } else { out = out substr(line, 1, k - 1); line = substr(line, k + 4); inc = 1 }
+                  }
+                }
+                print out
+              }'
+          }
+          # 見出しがあるか（1 つめは見出しの文字、2 つめは説明の文）
+          has_heading() {
+            printf '%s\n' "$2" | awk -v h="$1" '/^#/ && index($0, h) > 0 { found = 1 } END { exit found ? 0 : 1 }'
+          }
+          # 見出しの下に書いてある文（次の見出しまで）。空白は取りのぞく
+          section() {
+            printf '%s\n' "$2" | awk -v h="$1" '/^#/ { inside = (index($0, h) > 0); next } inside { print }' | tr -d ' \t\n' | sed 's/　//g'
+          }
+          filled() { has_heading "$1" "$2" && [ -n "$(section "$1" "$2")" ]; }
+
+          # 1. 公開で、開けるか
+          vis=$(api "repos/$REPO" --jq '.visibility')
+          branch=$(api "repos/$REPO" --jq '.default_branch')
+          case "$branch" in ''|null|*[!A-Za-z0-9._/-]*) branch=main ;; esac
+          case "$vis" in
+            public) add_ok '1. リポジトリは公開（Public）で、だれでも開けます。' ;;
+            private|internal) add_todo '1. リポジトリが公開になっていません。公開してよいかは、第 7 回の点検をしてから、自分で決めます。公開しないときは、講座のページの点検リストで代えます。' ;;
+            *) add_todo '1. リポジトリの情報を読めませんでした。少し待ってから、もう一度動かしてください。' ;;
+          esac
+
+          # 2. README が、ひな形のままではないか
+          readme=$(read_file README.md)
+          if [ -z "$readme" ]; then
+            add_todo '2. README.md が見つかりませんでした。第 11 回の手順で、README.md を書いてください。'
+          elif [ "$(marks "$readme")" -gt 0 ]; then
+            add_todo "2. README.md に、書きかえる前の印（【ここに…】）が、$(marks "$readme") 行残っています。第 11 回の手順で、自分のことばに書きかえてください。"
+          else
+            add_ok '2. README.md は、ひな形の印が残っていません（書きかえてあります）。'
+          fi
+
+          # 3. GitHub の画面の外（パソコンやコードスペース）で作ったコミットがあるか
+          #    GitHub の画面で作ったコミットには、GitHub が署名し、作った人（committer）が web-flow になる。
+          #    それ以外で、親が 1 つのコミット（マージでも、最初のコミットでもないもの）を数える。
+          #    （この見分け方は、本物のリポジトリでは、まだ試していません）
+          n3=$(api "repos/$REPO/commits?sha=$branch&per_page=100" --jq '[.[] | select((.parents | length) == 1) | select((.committer.login // "") != "web-flow")] | length')
+          case "$n3" in ''|*[!0-9]*) n3='' ;; esac
+          if [ -z "$n3" ]; then
+            add_todo '3. コミットの一覧を読めませんでした。少し待ってから、もう一度動かしてください。'
+          elif [ "$n3" -gt 0 ]; then
+            add_ok "3. GitHub の画面の外（パソコンやコードスペース）で作ったコミットが、${n3} つあります。"
+          else
+            add_todo '3. GitHub の画面の外（パソコンやコードスペース）で作ったコミットが、見つかりませんでした。第 8 回のように、手元でコミットして、プッシュしてください。'
+          fi
+
+          # 4〜6. マージしたプルリクエスト（説明と、閉じた Issue）
+          prs=$(api "repos/$REPO/pulls?state=closed&per_page=100" --jq '.[] | select(.merged_at != null) | .number')
+          n_merged=0
+          closed_by=''
+          desc_by=''
+          for n in $prs; do
+            case "$n" in ''|*[!0-9]*) continue ;; esac
+            n_merged=$((n_merged + 1))
+            body=$(api "repos/$REPO/pulls/$n" --jq '.body // ""' | strip_comments)
+            # 「Closes #1」などで書いた Issue が、閉じているか
+            for i in $(printf '%s\n' "$body" | grep -Eio '(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+#[0-9]+' | grep -Eo '[0-9]+$' || true); do
+              st=$(api "repos/$REPO/issues/$i" --jq 'if .pull_request then "pr" else .state end')
+              if [ "$st" = closed ] && [ -z "$closed_by" ]; then closed_by="#${n} で、Issue #${i}"; fi
+            done
+            # 説明に、確かめたこと（と、AI にたのんだこと）が書いてあるか
+            if filled '自分で確かめたこと' "$body"; then
+              if [ "$WITH_AI" = false ] || filled 'AI にたのんだこと' "$body"; then
+                [ -n "$desc_by" ] || desc_by="#${n}"
+              fi
+            fi
+          done
+          if [ "$n_merged" -gt 0 ]; then
+            add_ok "4. ブランチから出して、マージしたプルリクエストが、${n_merged} つあります。"
+          else
+            add_todo '4. マージしたプルリクエストが、見つかりませんでした。第 9 回のように、ブランチから出したプルリクエストを、マージしてください。'
+          fi
+          if [ -n "$closed_by" ]; then
+            add_ok "5. プルリクエストで、Issue を閉じています（${closed_by}）。"
+          else
+            add_todo '5. プルリクエストで閉じた Issue が、見つかりませんでした。説明に「Closes #1」のように Issue の番号を書いて、マージしてください（第 9 回）。'
+          fi
+          if [ "$WITH_AI" = false ]; then
+            want='「自分で確かめたこと」'
+          else
+            want='「AI にたのんだこと」と「自分で確かめたこと」'
+          fi
+          if [ -n "$desc_by" ]; then
+            add_ok "6. プルリクエストの説明に、${want}が書いてあります（${desc_by}）。"
+          else
+            add_todo "6. 説明に${want}を書いて、マージしたプルリクエストが、見つかりませんでした。次のプルリクエストで、見出しの下に書いてください（第 10 回）。"
+          fi
+
+          # 7. AGENTS.md に、きまりが書き足されているか
+          if [ "$WITH_AI" = false ]; then
+            add_ok '7. AI に関わる点は、えらばなかったので、見ていません。'
+          else
+            agents=$(read_file AGENTS.md)
+            rules=$(printf '%s\n' "$agents" | awk '/^#/ { inside = (index($0, "きまり") > 0); next } inside && /^[[:space:]]*[-*][[:space:]]+[^[:space:]]/ && index($0, "【ここに") == 0 { n++ } END { print n + 0 }')
+            if [ -z "$agents" ]; then
+              add_todo '7. AGENTS.md が見つかりませんでした。第 10 回の手順で、AI への申し送りのファイルを作ってください。'
+            elif [ "$(marks "$agents")" -gt 0 ]; then
+              add_todo "7. AGENTS.md に、書きかえる前の印（【ここに…】）が、$(marks "$agents") 行残っています。第 10 回の手順で、きまりを書いてください。"
+            elif [ "$rules" -gt 0 ]; then
+              add_ok "7. AGENTS.md の「きまり」に、${rules} つ書いてあります。"
+            else
+              add_todo '7. AGENTS.md の「## きまり」の下に、きまりが見つかりませんでした。「- 」で始まる行で書いてください（第 10 回）。'
+            fi
+          fi
+
+          # 8. サイトが開けるか（GitHub Pages の住所。読めないときは、決まった形の住所を使う）
+          site=$(api "repos/$REPO/pages" --jq '.html_url // ""')
+          case "$site" in https://*) ;; *) site='' ;; esac
+          if [ -z "$site" ]; then
+            owner=$(printf '%s' "${REPO%%/*}" | tr 'A-Z' 'a-z')
+            name=${REPO#*/}
+            if [ "$(printf '%s' "$name" | tr 'A-Z' 'a-z')" = "${owner}.github.io" ]; then site="https://${owner}.github.io/"; else site="https://${owner}.github.io/${name}/"; fi
+          fi
+          code=$(curl -sS -L -o /dev/null -w '%{http_code}' --max-time 20 "$site" 2>/dev/null || true)
+          if [ "$code" = 200 ]; then
+            add_ok "8. サイトが開けます（${site}）。"
+          else
+            add_todo "8. サイト（${site}）を開けませんでした。「Settings」→「Pages」で、第 9 回の公開の設定をしたかを見てください。公開まで、10 分ほどかかることがあります。"
+          fi
+
+          if [ "$todo_n" -eq 0 ]; then
+            head='結果：**ぜんぶ確かめられました。** 実践編の「やってみよう」は、これで修了です。'
+          else
+            head="結果：**まだのことが ${todo_n} つ**あります。下の直し方を見て直してから、もう一度「Run workflow」で動かしてください。"
+          fi
+          msg=$(
+            printf '%s\n' '## 提出の確認' '' "リポジトリ：https://github.com/${REPO}" '' "$head" ''
+            if [ -n "$ok" ]; then printf '%s\n' '### 確かめられたこと' ''; printf '%s\n' "$ok"; fi
+            if [ -n "$todo" ]; then printf '%s\n' '### まだ確かめられないこと（理由と直し方）' ''; printf '%s\n' "$todo"; fi
+            printf '%s\n' '_この確認は、決まった点だけを機械が見ています。内容のよしあしは見ていません。点数もつけません。_'
+          )
+          printf '%s\n' "$msg"
+          printf '%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$todo_n" -gt 0 ]; then
+            echo "::error title=提出の確認::まだのことが ${todo_n} つあります。この実行のページの下（Summary）に、直し方があります。"
+            exit 1
+          fi
